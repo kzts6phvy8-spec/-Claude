@@ -151,6 +151,19 @@
   #send svg { width: 18px; height: 18px; }
   .note { text-align: center; font-size: 11px; color: var(--muted); margin-top: 6px; }
 
+  /* 検索 */
+  .searchbar { flex: none; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--bg); }
+  .searchbar[hidden] { display: none; }
+  .searchrow { max-width: 720px; margin: 0 auto; display: flex; gap: 8px; }
+  .searchrow input {
+    flex: 1; min-width: 0; font: inherit; font-size: 16px; padding: 8px 12px; border-radius: 10px;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  }
+  .searchrow .btn { font-size: 14px; padding: 6px 12px; }
+  .searchopts { max-width: 720px; margin: 6px auto 0; display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
+  mark { background: #ffe58a; color: inherit; border-radius: 3px; padding: 0 1px; }
+  @media (prefers-color-scheme: dark) { mark { background: #7a6420; } }
+
   /* 読み取り形式の切り替え */
   .modebar { max-width: 720px; margin: 0 auto 6px; display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
   .seg { display: inline-flex; background: var(--surface-2); border-radius: 999px; padding: 2px; }
@@ -223,6 +236,9 @@
 <body>
 <header>
   <h1><img src="icon-192.png" alt="">スクショメモ</h1>
+  <button class="icon-btn" id="openSearch" aria-label="答えを検索" title="検索">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+  </button>
   <button class="icon-btn" id="exportAll" aria-label="すべてのメモを書き出す" title="すべて書き出し">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 8 5-5 5 5"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg>
   </button>
@@ -231,6 +247,19 @@
   </button>
 </header>
 
+<div class="searchbar" id="searchbar" hidden>
+  <div class="searchrow">
+    <input type="search" id="search" placeholder="答え・問題文で検索（ひらがな/カタカナどちらでも）" autocomplete="off" enterkeyhint="search">
+    <button type="button" class="btn" id="closeSearch">閉じる</button>
+  </div>
+  <div class="searchopts">
+    <div class="seg" role="group" aria-label="検索する場所">
+      <button type="button" data-scope="answer">答え</button>
+      <button type="button" data-scope="all">答え＋問題文</button>
+    </div>
+    <span id="searchCount"></span>
+  </div>
+</div>
 <main id="chat"><div class="inner" id="messages"></div></main>
 
 <footer>
@@ -492,9 +521,60 @@
     return b;
   }
 
+  // ---------- 検索 ----------
+  let searchQuery = '';
+  let searchScope = 'answer';   // 'answer' = 答えだけ / 'all' = 答え＋問題文
+  // 全角・半角、カタカナ・ひらがな、大文字・小文字、記号の違いを無視して比べる
+  const fold = t => (t || '').normalize('NFKC').toLowerCase()
+    .replace(/[\u30a1-\u30f6]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60))
+    .replace(/[\s・、。，．,.「」『』（）()！!？?ー－\-〜~]/g, '');
+  function searchHit(m) {
+    if (m.kind !== 'ocr' || m.skip) return 0;
+    const q = fold(searchQuery);
+    if (!q) return 0;
+    const answer = m.quiz ? m.quiz.answer : m.title;
+    if (fold(answer).includes(q)) return 2;                       // 答えに一致（上に並べる）
+    if (searchScope === 'all' && fold(m.quiz ? m.quiz.question : m.text).includes(q)) return 1;
+    return 0;
+  }
+  // 見つかった文字に印を付ける（ひらがな/カタカナの違いも含めて探す）
+  function highlight(text) {
+    const q = fold(searchQuery);
+    const frag = document.createDocumentFragment();
+    if (!q || !text) { frag.append(text || ''); return frag; }
+    // 1文字ずつ fold した位置を対応させて探す
+    const chars = [...text];
+    const folded = chars.map(c => fold(c));
+    let i = 0, start = 0;
+    while (i < chars.length) {
+      let j = i, acc = '';
+      while (j < chars.length && acc.length < q.length) { acc += folded[j]; j++; }
+      if (acc === q && folded[i]) {
+        frag.append(chars.slice(start, i).join(''));
+        frag.append(el('mark', { text: chars.slice(i, j).join('') }));
+        start = i = j;
+      } else i++;
+    }
+    frag.append(chars.slice(start).join(''));
+    return frag;
+  }
+
+  function renderSearch() {
+    const hits = messages.map(m => [m, searchHit(m)]).filter(x => x[1] > 0)
+      .sort((a, b) => b[1] - a[1] || (a[0].at || 0) - (b[0].at || 0));
+    $('searchCount').textContent = searchQuery ? `${hits.length}件` : '';
+    if (!hits.length) {
+      listEl.append(el('div', { class: 'welcome', text: searchQuery ? '見つかりませんでした' : '答えを入力してください' }));
+      return;
+    }
+    for (const [m] of hits.slice(0, 300)) listEl.append(renderMessage(m));
+    if (hits.length > 300) listEl.append(el('div', { class: 'welcome', text: `ほか ${hits.length - 300}件。もう少し詳しく入力してください` }));
+  }
+
   // ---------- 描画 ----------
   function render() {
     listEl.replaceChildren();
+    if (searchQuery || !$('searchbar').hidden) { renderSearch(); return; }
     if (!messages.length) {
       const w = el('div', { class: 'welcome' }, [
         el('img', { src: 'icon-192.png', alt: '' }),
@@ -582,6 +662,7 @@
             document.createTextNode(m.title || 'メモ'),
             m.quiz ? el('span', { class: 'tag', text: 'クイズ' }) : null,
             m.duplicate ? el('span', { class: 'tag dup', text: '重複' }) : null,
+            m.source === 'recover' ? el('span', { class: 'tag', text: '復元' }) : null,
             m.saved ? el('span', { class: 'tag saved', text: '保存済み ×', role: 'button', onclick: () => {
               if (!confirm('「保存済み」を取り消して、もう一度一括保存の対象にしますか？')) return;
               m.saved = false; saveMessages(); updateMessage(m);
@@ -606,10 +687,10 @@
   function renderQuizBody(q) {
     const a = el('div', { class: 'quiz-a' }, [
       el('span', { class: 'badge a', text: 'A' }),
-      el('span', { class: 'quiz-answer', text: q.answer || '（読み取れませんでした）' }),
+      el('span', { class: 'quiz-answer' }, [searchQuery ? highlight(q.answer) : (q.answer || '（読み取れませんでした）')]),
     ]);
     return el('div', { class: 'card-body expanded' }, [
-      el('div', { class: 'quiz-q' }, [el('span', { class: 'badge q', text: 'Q' }), el('span', { text: q.question })]),
+      el('div', { class: 'quiz-q' }, [el('span', { class: 'badge q', text: 'Q' }), el('span', {}, [searchQuery && searchScope === 'all' ? highlight(q.question) : q.question])]),
       a
     ]);
   }
@@ -639,6 +720,7 @@
   }
 
   function addMessage(m) {
+    if (!$('searchbar').hidden) { messages.push(m); return; }   // 検索中は一覧に足さない
     if (!messages.length) listEl.replaceChildren();
     messages.push(m);
     listEl.append(renderMessage(m));
@@ -1216,7 +1298,9 @@
     const lastBatch = messages.reduce((x, m) => Math.max(x, m.batch || 0), 0);
     const inBatch = lastBatch ? messages.filter(m => m.batch === lastBatch) : [];
     const doneB = inBatch.filter(m => m.kind === 'ocr').length;
-    const summary = inBatch.length ? `最後に送った${inBatch.length}枚：完了 ${doneB}・待ち ${inBatch.filter(m => m.kind === 'remote' && !m.sendFailed).length}・失敗 ${inBatch.length - doneB - inBatch.filter(m => m.kind === 'remote' && !m.sendFailed).length}\n` : '';
+    const dupB = inBatch.filter(m => m.kind === 'ocr' && m.duplicate).length;
+    const skipB = inBatch.filter(m => m.kind === 'ocr' && m.skip).length;
+    const summary = inBatch.length ? `最後に送った${inBatch.length}枚：完了 ${doneB}` + (dupB || skipB ? `（うち重複 ${dupB}・クイズ以外 ${skipB}）` : '') + `・待ち ${inBatch.filter(m => m.kind === 'remote' && !m.sendFailed).length}・失敗 ${inBatch.length - doneB - inBatch.filter(m => m.kind === 'remote' && !m.sendFailed).length}\n` : '';
     if (uploading && progress.total) {
       txt.textContent = `サーバーへ送信中 ${progress.done} / ${progress.total} 枚（送り終わるまで開いたままに）`;
       btn.hidden = true;
@@ -1523,6 +1607,8 @@
       const all = [...found.values()];
       const list = all.filter(x => !have.has(x.id)).sort((a, b) => (a.at || 0) - (b.at || 0) || (a.id < b.id ? -1 : 1));
       list.forEach(applyRemoteResult);
+      const restored = new Set(list.map(x => x.id));
+      messages.forEach(m => { if (restored.has(m.id)) m.source = 'recover'; });
       dropStaleRemote();
       const ok = await saveMessages();
       render(); scrollToBottom();
@@ -1557,10 +1643,35 @@
     messages = []; saveMessages(); render(); dlg.close();
   });
 
-  function renderMode() {
-    document.querySelectorAll('.seg button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === settings.mode)));
+  function openSearch() {
+    $('searchbar').hidden = false;
+    $('search').focus();
+    render();
   }
-  document.querySelectorAll('.seg button').forEach(b => b.addEventListener('click', () => {
+  function closeSearch() {
+    $('searchbar').hidden = true;
+    searchQuery = ''; $('search').value = '';
+    render(); scrollToBottom();
+  }
+  let searchTimer;
+  $('openSearch').addEventListener('click', () => ($('searchbar').hidden ? openSearch() : closeSearch()));
+  $('closeSearch').addEventListener('click', closeSearch);
+  $('search').addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { searchQuery = $('search').value.trim(); render(); chatEl.scrollTop = 0; }, 150);
+  });
+  function renderScope() {
+    document.querySelectorAll('[data-scope]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.scope === searchScope)));
+  }
+  document.querySelectorAll('[data-scope]').forEach(b => b.addEventListener('click', () => {
+    searchScope = b.dataset.scope; renderScope(); render(); chatEl.scrollTop = 0;
+  }));
+  renderScope();
+
+  function renderMode() {
+    document.querySelectorAll('[data-mode]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === settings.mode)));
+  }
+  document.querySelectorAll('[data-mode]').forEach(b => b.addEventListener('click', () => {
     settings.mode = b.dataset.mode;
     storage.set(KEY_SETTINGS, settings);
     renderMode();
