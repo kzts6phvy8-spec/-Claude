@@ -337,6 +337,12 @@
       <input type="text" id="model" autocomplete="off" autocapitalize="off" spellcheck="false">
       <small>既定は <code>gemini-flash-lite-latest</code>（最新の Flash-Lite）。固定したい場合は <code>gemini-2.5-flash-lite</code> などを入力。</small>
     </label>
+    <div class="bgbox">
+      <b>このアプリの記録</b>
+      <small id="storeInfo"></small>
+      <button type="button" class="btn" id="showDupLog">自動で消した重複を見る</button>
+      <div id="dupLog" style="display:none;max-height:240px;overflow:auto;font-size:13px;white-space:pre-wrap"></div>
+    </div>
     <div class="dlg-buttons">
       <button type="button" class="btn" id="unsaveAll">保存済みを全部戻す</button>
       <button type="button" class="btn" id="dropSaved" style="margin-right:auto">保存済みを履歴から消す</button>
@@ -724,6 +730,13 @@
   const KEY_DUP = 'screenmemo.dupRemoved';
   const dupRemoved = storage.get(KEY_DUP, {});
   let dupDroppedNow = 0;
+  const KEY_DUPLOG = 'screenmemo.dupLog';
+  function logDup(m) {
+    const log = storage.get(KEY_DUPLOG, []);
+    log.push({ q: m.quiz ? m.quiz.question : m.title, a: m.quiz ? m.quiz.answer : '', at: Date.now() });
+    storage.set(KEY_DUPLOG, log.slice(-1000));
+  }
+
   function dropDuplicate(m) {
     m.dropped = true;
     messages = messages.filter(x => x !== m);
@@ -732,6 +745,7 @@
     if (node) node.remove();
     if (m.batch) { dupRemoved[m.batch] = (dupRemoved[m.batch] || 0) + 1; storage.set(KEY_DUP, dupRemoved); }
     dupDroppedNow++;
+    logDup(m);
   }
 
   function updateMessage(m) {
@@ -1615,6 +1629,11 @@
     $('saveJoin').value = settings.saveJoin || 'one';
     $('rpm').value = settings.rpm;
     $('bgUrl').value = settings.bgUrl;
+    const standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
+    const cnt = k => messages.filter(m => m.kind === 'ocr' && !m.skip && (k === 'saved' ? m.saved : !m.saved)).length;
+    $('storeInfo').textContent = `今開いているのは「${standalone ? 'ホーム画面のアプリ' : 'Safari のページ'}」です。履歴：問題 ${cnt('saved') + cnt('unsaved')}件（メモ保存済み ${cnt('saved')}件）・解析待ち ${messages.filter(m => m.kind === 'remote').length}件・メモに書いた問題の記録 ${savedKeys.size}件`
+      + (standalone ? '' : '\n※ホーム画面のアプリと Safari は記録が別々です。いつもはホーム画面のアイコンから開いてください。');
+    $('dupLog').style.display = 'none';
     $('bgState').textContent = settings.bgUrl ? '接続先が設定されています（送信はサーバー経由になります）' : '未設定（送信はこの画面の中で解析します）';
     dlg.showModal();
   }
@@ -1698,6 +1717,14 @@
       keepAwake(false);
     }
   });
+  $('showDupLog').addEventListener('click', () => {
+    const log = storage.get(KEY_DUPLOG, []);
+    const box = $('dupLog');
+    box.style.display = box.style.display === 'none' ? 'block' : 'none';
+    box.textContent = log.length
+      ? `自動で消した重複 ${log.length}件（新しい順。同じ問題がもう1枚あるか、メモに書き済みです）\n\n` + log.slice().reverse().map(x => `${fmtDate(x.at)}　A. ${x.a}\nQ. ${x.q}`).join('\n\n')
+      : 'まだありません';
+  });
   $('dropSaved').addEventListener('click', () => {
     const n = messages.filter(m => m.saved).length;
     if (!n) { toast('保存済みのメモはありません'); return; }
@@ -1756,8 +1783,16 @@
   loadMessages().then(() => {
     messages.forEach(m => { if (m.saved && keyOf(m)) savedKeys.add(keyOf(m)); });
     persistSavedKeys();
+    // 以前の版で残った重複カードは、元の問題が履歴かメモに残っている時だけ消す（元が無ければ普通のカードに戻す）
     const before = messages.length;
-    messages = messages.filter(m => !m.duplicate);
+    const originals = new Set(messages.filter(m => m.quiz && !m.duplicate).map(keyOf));
+    messages = messages.filter(m => {
+      if (!m.duplicate) return true;
+      const k = keyOf(m);
+      if (originals.has(k) || savedKeys.has(k) || seenQuestions.has(k)) { logDup(m); return false; }
+      delete m.duplicate; originals.add(k);
+      return true;
+    });
     const removedDup = before - messages.length;
     if (removedDup) { saveMessages(); setTimeout(() => toast(`重複していた ${removedDup}件を削除しました`), 800); }
     if (dropStaleRemote()) saveMessages();
