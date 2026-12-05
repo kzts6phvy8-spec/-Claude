@@ -644,7 +644,7 @@
       const body = m.quiz ? renderQuizBody(m.quiz) : el('div', { class: 'card-body', text: m.text || (m.skip ? '（クイズ画面ではなかったため、メモにしません）' : '（文字が見つかりませんでした）') });
       const actions = m.skip ? el('div', { class: 'card-actions' }) : el('div', { class: 'card-actions' }, [
         chip('share', '共有', async () => {
-          if (await shareText(m.quiz ? '' : m.title, m.text)) { markSaved(m); saveMessages(); updateMessage(m); }
+          if (await shareText(m.quiz ? '' : m.title, m.text)) { markSaved(m); persistSavedKeys(); saveMessages(); updateMessage(m); }
         }, 'primary'),
         chip('copy', 'コピー', () => copyText(m.text)),
       ]);
@@ -664,8 +664,8 @@
             m.duplicate ? el('span', { class: 'tag dup', text: '重複' }) : null,
             m.source === 'recover' ? el('span', { class: 'tag', text: '復元' }) : null,
             m.saved ? el('span', { class: 'tag saved', text: '保存済み ×', role: 'button', onclick: () => {
-              if (!confirm('「保存済み」を取り消して、もう一度一括保存の対象にしますか？')) return;
-              m.saved = false; saveMessages(); updateMessage(m);
+              if (!confirm('「保存済み」を取り消して、もう一度一括保存の対象にしますか？（メモアプリに入っていない時だけ使ってください。入っていると同じ文が二重になります）')) return;
+              m.saved = false; savedKeys.delete(keyOf(m)); persistSavedKeys(); saveMessages(); updateMessage(m);
             } }) : null,
             el('span', { class: 'card-date', text: fmtDate(m.at) })
           ])
@@ -708,10 +708,30 @@
     if (!storage.set(KEY_SEEN, [...seenQuestions])) toast('保存容量が足りず、重複チェック用の記録を保存できませんでした');
   }
 
+  // メモアプリに書いた問題（同じ問題を二度と書き足さないための記録）
+  const KEY_SAVEDQ = 'screenmemo.savedQuestions';
+  const savedKeys = new Set(storage.get(KEY_SAVEDQ, []));
+  const keyOf = m => (m && m.quiz ? normalize(m.quiz.question) : '');
+  function persistSavedKeys() { storage.set(KEY_SAVEDQ, [...savedKeys]); }
+
   function isDuplicateQuiz(q, self) {
     const key = normalize(q.question);
     if (!key) return false;
-    return seenQuestions.has(key) || messages.some(m => m !== self && m.quiz && !m.duplicate && normalize(m.quiz.question) === key);
+    return seenQuestions.has(key) || savedKeys.has(key) || messages.some(m => m !== self && m.quiz && !m.duplicate && normalize(m.quiz.question) === key);
+  }
+
+  // 重複したカードは消す（何件消したかは、送った回ごとに数えておく）
+  const KEY_DUP = 'screenmemo.dupRemoved';
+  const dupRemoved = storage.get(KEY_DUP, {});
+  let dupDroppedNow = 0;
+  function dropDuplicate(m) {
+    m.dropped = true;
+    messages = messages.filter(x => x !== m);
+    jobStore.del(m.id);
+    const node = listEl.querySelector(`[data-id="${m.id}"]`);
+    if (node) node.remove();
+    if (m.batch) { dupRemoved[m.batch] = (dupRemoved[m.batch] || 0) + 1; storage.set(KEY_DUP, dupRemoved); }
+    dupDroppedNow++;
   }
 
   function updateMessage(m) {
@@ -770,7 +790,11 @@
   // ショートカット側でこの区切り文字で分割し、1件ずつ「メモを作成」する
   const MEMO_SEPARATOR = '@@@@';
 
-  function markSaved(m) { m.saved = true; delete m.thumb; }
+  function markSaved(m) {
+    m.saved = true; delete m.thumb;
+    const k = keyOf(m);
+    if (k) savedKeys.add(k);
+  }
 
   const unsavedMemos = () => messages.filter(m => m.kind === 'ocr' && m.text && !m.duplicate && !m.saved);
 
@@ -782,16 +806,26 @@
   }
 
   async function saveToNotes(list) {
-    if (!list.length) { toast('保存するメモがありません'); return; }
+    const seen = new Set();
+    const skipped = [];
+    list = list.filter(m => {
+      const k = keyOf(m);
+      if (!k) return true;
+      if (savedKeys.has(k) || seen.has(k)) { skipped.push(m); return false; }
+      seen.add(k);
+      return true;
+    });
+    if (skipped.length) { skipped.forEach(m => { m.saved = true; delete m.thumb; }); toast(`メモに書いてある問題 ${skipped.length}件は書き足しません`); }
+    if (!list.length) { saveMessages(); render(); if (!skipped.length) toast('保存するメモがありません'); return; }
     if (settings.saveMethod === 'shortcut') {
       // 1つのメモにまとめる時は空行で区切る（ショートカット側で分割されないので、1回で1つのメモに入る）
       await copyText(list.map(m => m.text).join(settings.saveJoin === 'each' ? MEMO_SEPARATOR : '\n\n') + '\n', true);
-      list.forEach(markSaved);
+      list.forEach(markSaved); persistSavedKeys();
       saveMessages(); render();
       location.href = 'shortcuts://run-shortcut?name=' + encodeURIComponent(settings.shortcutName) + '&input=clipboard';
     } else {
       const ok = await shareText('', list.map(m => m.text).join('\n\n'));
-      if (ok) { list.forEach(markSaved); saveMessages(); render(); }
+      if (ok) { list.forEach(markSaved); persistSavedKeys(); saveMessages(); render(); }
     }
   }
 
@@ -1045,7 +1079,7 @@
         const quiz = await ocrQuiz(job.base64, job.instruction);
         if (quiz) {
           Object.assign(m, { pending: false, kind: 'ocr', quiz, title: quiz.answer || 'クイズ', text: formatQuiz(quiz) });
-          m.duplicate = isDuplicateQuiz(quiz, m);
+          if (isDuplicateQuiz(quiz, m)) dropDuplicate(m);
         } else {
           // クイズ画面ではない → メモにしない（クイズまとめに余計な文章が入らないように）
           Object.assign(m, { pending: false, kind: 'ocr', title: 'クイズ以外', text: '', skip: true });
@@ -1063,7 +1097,7 @@
     } finally {
       job.base64 = null; // 大量処理でもメモリを使い切らないように
     }
-    updateMessage(m);
+    if (!m.dropped) updateMessage(m);
     saveMessages();
   }
 
@@ -1250,6 +1284,7 @@
   function applyRemoteResult(res) {
     let m = messages.find(x => x.id === res.id && x.kind === 'remote') || messages.find(x => x.id === res.id);
     if (!m) { m = { id: res.id, role: 'model', at: res.at || Date.now() }; messages.push(m); }
+    if (m.kind === 'ocr' && (m.quiz || m.skip)) { jobStore.del(m.id); return; }   // すでに受け取った結果
     const mode = m.mode || 'quiz';
     delete m.pending;
     try {
@@ -1264,7 +1299,7 @@
         const quiz = parseQuiz(raw);
         if (quiz) {
           Object.assign(m, { kind: 'ocr', quiz, title: quiz.answer || 'クイズ', text: formatQuiz(quiz) });
-          m.duplicate = isDuplicateQuiz(quiz, m);
+          if (isDuplicateQuiz(quiz, m)) dropDuplicate(m);
         } else {
           Object.assign(m, { kind: 'ocr', title: 'クイズ以外', text: '', skip: true });
         }
@@ -1297,7 +1332,7 @@
         await callServer('ack', { ids: results.map(x => x.id) });
         if (results.length < 50) break;
       }
-      if (got) { toast(`サーバーから ${got} 件の結果を受け取りました`); scrollToBottom(); }
+      if (got) { toast(`サーバーから ${got} 件の結果を受け取りました` + (dupDroppedNow ? `（重複 ${dupDroppedNow}件は自動で削除）` : '')); dupDroppedNow = 0; scrollToBottom(); }
     } catch (e) {
       serverError = e.message;
     } finally {
@@ -1336,9 +1371,9 @@
     const lastBatch = messages.reduce((x, m) => Math.max(x, m.batch || 0), 0);
     const inBatch = lastBatch ? messages.filter(m => m.batch === lastBatch) : [];
     const doneB = inBatch.filter(m => m.kind === 'ocr').length;
-    const dupB = inBatch.filter(m => m.kind === 'ocr' && m.duplicate).length;
+    const dupB = dupRemoved[lastBatch] || 0;
     const skipB = inBatch.filter(m => m.kind === 'ocr' && m.skip).length;
-    const summary = inBatch.length ? `最後に送った${inBatch.length}枚：完了 ${doneB}` + (dupB || skipB ? `（うち重複 ${dupB}・クイズ以外 ${skipB}）` : '') + `・待ち ${inBatch.filter(m => m.kind === 'remote' && !m.sendFailed).length}・失敗 ${inBatch.length - doneB - inBatch.filter(m => m.kind === 'remote' && !m.sendFailed).length}\n` : '';
+    const summary = inBatch.length ? `最後に送った${inBatch.length + dupB}枚：完了 ${doneB + dupB}` + (dupB || skipB ? `（重複 ${dupB}件は削除・クイズ以外 ${skipB}）` : '') + `・待ち ${inBatch.filter(m => m.kind === 'remote' && !m.sendFailed).length}・失敗 ${inBatch.length - doneB - inBatch.filter(m => m.kind === 'remote' && !m.sendFailed).length}\n` : '';
     if (uploading || preparing) {
       txt.textContent = summary + `サーバーへ送信中：準備 ${preparing}枚・送信待ち ${remoteQueued()}枚
 送り終わるまで画面を閉じないでください（閉じても、次に開いた時に続きから送ります）`;
@@ -1408,10 +1443,10 @@
       updateStatus();
     });
     progress.total = 0;
-    const ok = jobs.filter(j => j.msg.kind === 'ocr').length;
-    const dup = jobs.filter(j => j.msg.duplicate).length;
+    const dup = jobs.filter(j => j.msg.dropped).length;
+    const ok = jobs.filter(j => j.msg.kind === 'ocr' && !j.msg.dropped).length;
     if (dailyLimitHit) toast(`${ok}枚で今日の上限に達しました。残りは夕方以降に「まとめて再試行」してください`);
-    else if (jobs.length > 1) toast(`${ok} / ${jobs.length}枚をテキスト化しました` + (dup ? `（重複 ${dup}件）` : ''));
+    else if (jobs.length > 1) toast(`${ok} / ${jobs.length}枚をテキスト化しました` + (dup ? `（重複 ${dup}件は自動で削除）` : ''));
     updateStatus();
   }
 
@@ -1646,14 +1681,14 @@
       const all = [...found.values()];
       const list = all.filter(x => !have.has(x.id)).sort((a, b) => (a.at || 0) - (b.at || 0) || (a.id < b.id ? -1 : 1));
       list.forEach(applyRemoteResult);
-      const restored = new Set(list.map(x => x.id));
+      const restored = new Set(list.map(x => x.id).filter(id => messages.some(m => m.id === id)));
       messages.forEach(m => { if (restored.has(m.id)) m.source = 'recover'; });
       dropStaleRemote();
       const ok = await saveMessages();
       render(); scrollToBottom();
       $('bgState').textContent = !ok ? '✗ 復元した結果を端末に保存できませんでした'
         : all.length === 0 ? '✗ サーバーのゴミ箱に結果が見つかりませんでした（Google ドライブのゴミ箱を空にした、または30日を過ぎた可能性があります）'
-        : `✓ ${list.length}件を復元しました（すでにあった ${all.length - list.length}件は除外）`;
+        : `✓ ${restored.size}件を復元しました（すでにあった・重複の ${all.length - restored.size}件は除外）`;
     } catch (e) {
       $('bgState').textContent = /不明な操作/.test(e.message)
         ? '✗ サーバーのコードが古いため復元できません。① でコードをコピーして貼り直し、「デプロイを管理」→ 新バージョンでデプロイしてください'
@@ -1673,8 +1708,8 @@
   $('unsaveAll').addEventListener('click', () => {
     const list = messages.filter(m => m.saved);
     if (!list.length) { toast('保存済みのメモはありません'); return; }
-    if (!confirm(`保存済みの ${list.length} 件を、もう一度一括保存の対象に戻しますか？`)) return;
-    list.forEach(m => { m.saved = false; }); saveMessages(); render(); dlg.close();
+    if (!confirm(`保存済みの ${list.length} 件を、もう一度一括保存の対象に戻しますか？\n※メモアプリにすでに入っている問題も、もう一度書き足されて二重になります。ショートカットが動かず保存できていなかった時だけ使ってください。`)) return;
+    list.forEach(m => { m.saved = false; savedKeys.delete(keyOf(m)); }); persistSavedKeys(); saveMessages(); render(); dlg.close();
   });
   $('clearAll').addEventListener('click', () => {
     if (!confirm('すべての履歴（メモ）を削除します。よろしいですか？')) return;
@@ -1719,6 +1754,12 @@
   renderMode();
 
   loadMessages().then(() => {
+    messages.forEach(m => { if (m.saved && keyOf(m)) savedKeys.add(keyOf(m)); });
+    persistSavedKeys();
+    const before = messages.length;
+    messages = messages.filter(m => !m.duplicate);
+    const removedDup = before - messages.length;
+    if (removedDup) { saveMessages(); setTimeout(() => toast(`重複していた ${removedDup}件を削除しました`), 800); }
     if (dropStaleRemote()) saveMessages();
     if (messages.some(m => m.kind === 'remote' && m.queued)) setTimeout(runUploads, 1000);
     render();
