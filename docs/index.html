@@ -614,7 +614,7 @@
           m.thumb ? el('img', { src: m.thumb, alt: '' }) : null,
           m.sendFailed
             ? el('div', { class: 'error', style: 'flex:1;border:none;padding:0;background:none', text: '⚠️ サーバーに送れませんでした（' + m.sendFailed + '）' })
-            : el('div', { class: 'loading', style: 'flex:1;padding:0' }, [dots, el('span', { text: 'サーバーで解析待ち（アプリを閉じても続きます）' })]),
+            : el('div', { class: 'loading', style: 'flex:1;padding:0' }, [dots, el('span', { text: m.queued ? '送信待ち（このアプリが送ります）' : 'サーバーで解析待ち（アプリを閉じても続きます）' })]),
           m.sendFailed ? chip('retry', '再送', () => resendRemote([m]), 'primary') : null,
           chip('trash', '取消', () => { callServer('cancel', { ids: [m.id] }).catch(() => {}); jobStore.del(m.id); removeMessage(m.id); })
         ])
@@ -1113,57 +1113,111 @@
     return json;
   }
 
-  // 画像を準備してサーバーに預ける（8枚ずつまとめて送る）。送り終われば閉じてよい
-  const SEND_GROUP = 4;   // 1回にサーバーへ送る枚数（多いと時間切れになりやすい）
+  // ---------- サーバーへの送信 ----------
+  // 選んだ画像は全部先に準備して端末に保存し、「送信待ち」のカードにしてから送る。
+  // 送っている途中でアプリが終了しても、次に開いた時に続きから送る（以前はここで残りが消えていた）
+  const SEND_GROUP = 4;      // 1回にサーバーへ送る枚数
+  const SEND_PARALLEL = 3;   // 同時に送る本数
+  const memJobs = new Map(); // 端末に保存できなかった依頼（画面を閉じると消える）
+  const sendingIds = new Set();
+  let preparing = 0;         // 準備中の残り枚数
+  let uploadRunning = false;
 
-  async function enqueueGroup(group) {
+  const getJob = async id => memJobs.get(id) || await jobStore.get(id);
+  async function keepJob(id, job) {
+    if (idb.db) { try { await idb.set('job:' + id, job); return true; } catch { /* 下へ */ } }
+    memJobs.set(id, job);
+    return false;
+  }
+
+  async function enqueueGroup(items) {
     let lastErr;
     for (let attempt = 0; attempt < 3; attempt++) {
-      try { await callServer('enqueue', { jobs: group.map(g => g.job) }); return null; }
+      try { await callServer('enqueue', { jobs: items.map(g => g.job) }); return null; }
       catch (e) { lastErr = e; await sleep(3000 * (attempt + 1)); }
     }
     return lastErr;
   }
 
-  // 画像を準備してサーバーに預ける。送り終われば閉じてよい
   async function sendRemote(files, instruction) {
-    uploading = true;
     serverInfo = null;   // 送信前の件数は古くなるので、次に問い合わせるまで使わない
-    progress.done = 0; progress.total = files.length;
-    updateStatus();
-    keepAwake(true);
     const model = (settings.model || DEFAULT_MODEL).trim().replace(/^models\//, '');
     const batch = Date.now();
-    let sent = 0, failed = 0;
-    for (let i = 0; i < files.length; i += SEND_GROUP) {
-      const group = [];
-      for (const f of files.slice(i, i + SEND_GROUP)) {
-        try {
-          const p = await prepareFile(f.file, settings.mode);
-          const id = seqId();
-          const job = { id, model, body: settings.mode === 'quiz' ? quizBody(p.base64, instruction) : generalBody(p.base64, instruction) };
-          group.push({ msg: { id, role: 'model', kind: 'remote', mode: settings.mode, batch, thumb: p.thumb, at: Date.now() }, job });
-          await jobStore.put(id, job);
-        } catch { failed++; }
-      }
-      // 待ちのカードは送る前に作る（送っている最中に結果が先に届いても、このカードに入る）
-      group.forEach(g => addMessage(g.msg));
-      saveMessages();
-      const err = group.length ? await enqueueGroup(group) : null;
-      if (!err) {
-        sent += group.length;
-      } else {
-        // 送れなかった分は「送信失敗」として残す（画像は端末に取ってあるので再送できる）
-        group.forEach(g => { g.msg.sendFailed = err.message; updateMessage(g.msg); });
-        saveMessages();
-        failed += group.length;
-      }
-      progress.done = Math.min(files.length, i + SEND_GROUP);
+    let volatile = 0, bad = 0;
+    preparing = files.length;
+    keepAwake(true);
+    updateStatus();
+    runUploads();   // 準備しながら送る
+    for (const f of files) {
+      try {
+        const p = await prepareFile(f.file, settings.mode);
+        const id = seqId();
+        const job = { id, model, body: settings.mode === 'quiz' ? quizBody(p.base64, instruction) : generalBody(p.base64, instruction) };
+        if (!(await keepJob(id, job))) volatile++;
+        addMessage({ id, role: 'model', kind: 'remote', mode: settings.mode, batch, thumb: p.thumb, at: Date.now(), queued: true });
+      } catch { bad++; }
+      preparing--;
+      if (preparing % 10 === 0) await saveMessages();
       updateStatus();
     }
-    progress.total = 0;
-    uploading = false;
-    keepAwake(false);
+    preparing = 0;
+    await saveMessages();
+    if (volatile) toast(`端末の空き容量が足りないため、${volatile}枚は送り終わるまで画面を閉じないでください`);
+    if (bad) toast(`${bad}枚は画像を読み込めませんでした`);
+    runUploads();
+  }
+
+  // 「送信待ち」のカードを、3本同時に4枚ずつ送る
+  async function runUploads() {
+    if (uploadRunning || !settings.bgUrl) return;
+    uploadRunning = true;
+    uploading = true;
+    keepAwake(true);
+    updateStatus();
+    let sent = 0, failed = 0;
+    const take = () => {
+      const g = messages.filter(m => m.kind === 'remote' && m.queued && !sendingIds.has(m.id)).slice(0, SEND_GROUP);
+      g.forEach(m => sendingIds.add(m.id));
+      return g;
+    };
+    const worker = async () => {
+      for (;;) {
+        const group = take();
+        if (!group.length) {
+          if (preparing > 0) { await sleep(300); continue; }
+          return;
+        }
+        const items = [];
+        for (const m of group) {
+          const job = await getJob(m.id);
+          if (job) { items.push({ m, job }); continue; }
+          sendingIds.delete(m.id);
+          m.queued = false;
+          m.sendFailed = '画像が端末に残っていません（もう一度スクショを選んで送ってください）';
+          failed++;
+          updateMessage(m);
+        }
+        if (items.length) {
+          const err = await enqueueGroup(items);
+          for (const { m } of items) {
+            sendingIds.delete(m.id);
+            m.queued = false;
+            if (err) { m.sendFailed = err.message; failed++; }
+            else { delete m.sendFailed; m.sentAt = Date.now(); sent++; memJobs.delete(m.id); }
+            updateMessage(m);
+          }
+        }
+        await saveMessages();
+        updateStatus();
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: SEND_PARALLEL }, worker));
+    } finally {
+      uploadRunning = false;
+      uploading = false;
+      if (!preparing) keepAwake(false);
+    }
     if (sent) {
       toast(`${sent}枚をサーバーに預けました。アプリを閉じても解析が続きます` + (failed ? `（送れなかった ${failed}枚は下の「失敗分を再送」で送り直せます）` : ''));
       callServer('kick').catch(() => {});   // 1分ごとの起動を待たずに解析を始めてもらう
@@ -1174,43 +1228,19 @@
     updateStatus();
   }
 
-  // 失敗したものを、取っておいた画像で送り直す
+  // 失敗したもの・見つからないものを、取っておいた画像で送り直す（同じ ID なのでサーバーで二重にならない）
   async function resendRemote(list) {
-    if (!list.length || uploading) return;
-    uploading = true;
-    progress.done = 0; progress.total = list.length;
-    updateStatus();
-    keepAwake(true);
-    let sent = 0, missing = 0;
-    for (let i = 0; i < list.length; i += SEND_GROUP) {
-      const group = [];
-      for (const m of list.slice(i, i + SEND_GROUP)) {
-        const job = await jobStore.get(m.id);
-        if (!job) { missing++; continue; }
-        // 新しい ID で送り直す（古い依頼の結果が後から届いても、別のカードとして「重複」扱いになるだけ）
-        const oldId = m.id, newId = seqId();
-        const old = listEl.querySelector(`[data-id="${oldId}"]`);
-        if (old) old.dataset.id = newId;
-        job.id = newId; m.id = newId;
-        await jobStore.put(newId, job);
-        jobStore.del(oldId);
-        Object.assign(m, { kind: 'remote', mode: m.mode || 'quiz' });
-        delete m.sendFailed; delete m.retry; delete m.text;
-        updateMessage(m);
-        group.push({ msg: m, job });
-      }
-      const err = group.length ? await enqueueGroup(group) : null;
-      if (err) group.forEach(g => { g.msg.sendFailed = err.message; updateMessage(g.msg); });
-      else sent += group.length;
-      saveMessages();
-      progress.done = Math.min(list.length, i + SEND_GROUP);
-      updateStatus();
+    let missing = 0, n = 0;
+    for (const m of list) {
+      if (!(await getJob(m.id))) { missing++; continue; }
+      Object.assign(m, { kind: 'remote', mode: m.mode || 'quiz', queued: true });
+      delete m.sendFailed; delete m.retry; delete m.text;
+      updateMessage(m);
+      n++;
     }
-    progress.total = 0;
-    uploading = false;
-    keepAwake(false);
-    if (sent) { callServer('kick').catch(() => {}); setTimeout(pollRemote, 60000); }
-    toast(`${sent}枚を送り直しました` + (missing ? `（画像が残っていない ${missing}枚は、もう一度スクショを選んで送ってください）` : ''));
+    await saveMessages();
+    if (missing) toast(`画像が残っていない ${missing}枚は、もう一度スクショを選んで送ってください`);
+    if (n) runUploads();
     updateStatus();
   }
 
@@ -1281,13 +1311,21 @@
     messages = messages.filter(m => !(m.kind === 'remote' && done.has(m.id)));
     return before - messages.length;
   }
-  const remoteWaiting = () => messages.filter(m => m.kind === 'remote' && !m.sendFailed).length;
+  const remoteWaiting = () => messages.filter(m => m.kind === 'remote' && !m.queued && !m.sendFailed).length;
+  const remoteQueued = () => messages.filter(m => m.kind === 'remote' && m.queued).length;
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') pollRemote(); });
   setInterval(() => {
     if (document.visibilityState === 'visible' && (remoteWaiting() || (serverInfo && serverInfo.ready))) pollRemote();
   }, 30000);
 
   let statusAction = null;
+
+  function lostOnServer() {
+    if (!settings.bgUrl || serverError || !serverInfo || serverInfo.fresh === false) return false;
+    if (serverInfo.pending !== 0 || serverInfo.ready !== 0) return false;
+    const lastSent = messages.reduce((x, m) => (m.kind === 'remote' ? Math.max(x, m.sentAt || 0) : x), 0);
+    return Date.now() - lastSent > 3 * 60 * 1000;
+  }
 
   function updateStatus() {
     const failed = messages.filter(m => m.kind === 'error' && m._job).length;
@@ -1301,8 +1339,9 @@
     const dupB = inBatch.filter(m => m.kind === 'ocr' && m.duplicate).length;
     const skipB = inBatch.filter(m => m.kind === 'ocr' && m.skip).length;
     const summary = inBatch.length ? `最後に送った${inBatch.length}枚：完了 ${doneB}` + (dupB || skipB ? `（うち重複 ${dupB}・クイズ以外 ${skipB}）` : '') + `・待ち ${inBatch.filter(m => m.kind === 'remote' && !m.sendFailed).length}・失敗 ${inBatch.length - doneB - inBatch.filter(m => m.kind === 'remote' && !m.sendFailed).length}\n` : '';
-    if (uploading && progress.total) {
-      txt.textContent = `サーバーへ送信中 ${progress.done} / ${progress.total} 枚（送り終わるまで開いたままに）`;
+    if (uploading || preparing) {
+      txt.textContent = summary + `サーバーへ送信中：準備 ${preparing}枚・送信待ち ${remoteQueued()}枚
+送り終わるまで画面を閉じないでください（閉じても、次に開いた時に続きから送ります）`;
       btn.hidden = true;
       bar.classList.add('show');
     } else if (progress.total && progress.done < progress.total) {
@@ -1328,7 +1367,7 @@
       txt.textContent = !settings.bgUrl ? `サーバーで解析待ち ${waiting}件：⚙ でサーバーの URL を入れ直すと受け取れます`
         : serverError ? `サーバーに接続できません：${serverError}`
         : srvErr ? `サーバーで解析待ち ${waiting}件・サーバーでエラー：${srvErr.message}`
-        : serverInfo && serverInfo.pending === 0 && serverInfo.ready === 0
+        : lostOnServer()
           ? `解析待ち ${waiting}件がサーバーに見つかりません。右のボタンで送り直せます（画像は端末に取ってあります）`
         : serverInfo && !serverInfo.lastRunAt
           ? `サーバーで解析待ち ${waiting}件・サーバーがまだ一度も解析していません（Apps Script のトリガーを確認してください）`
@@ -1338,7 +1377,7 @@
         : srvBusy ? `サーバーで解析待ち ${waiting}件・${serverInfo.busy.reason}のため、時間をおいて自動でやり直しています（失敗にはしません）`
         : `サーバーで解析中 ${waiting}件・約${Math.ceil(waiting / 10)}分` + (serverInfo ? `（最後の解析：${ago(serverInfo.lastRunAt)}）` : '（アプリを閉じても続きます）');
       txt.textContent = summary + txt.textContent;
-      const lost = !!(settings.bgUrl && !serverError && !srvErr && serverInfo && serverInfo.pending === 0 && serverInfo.ready === 0);
+      const lost = !srvErr && lostOnServer();
       btn.textContent = lost ? '見つからない分を再送' : '結果を確認';
       statusAction = lost ? 'resendLost' : 'poll';
       btn.hidden = polling;
@@ -1681,6 +1720,7 @@
 
   loadMessages().then(() => {
     if (dropStaleRemote()) saveMessages();
+    if (messages.some(m => m.kind === 'remote' && m.queued)) setTimeout(runUploads, 1000);
     render();
     updateSaveBar();
     scrollToBottom();

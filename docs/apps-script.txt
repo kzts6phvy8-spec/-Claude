@@ -2,21 +2,20 @@
  * スクショメモ — バックグラウンド解析サーバー (Google Apps Script)
  *
  * iPhone のアプリを閉じている間も、Google のサーバー上でスクリーンショットを解析します。
- * - アプリから送られた解析依頼 (画像入り) を Google ドライブの「スクショメモ_解析キュー」フォルダに置く
- * - 1 分ごとに起動して Gemini API に送り、結果を同じフォルダに保存する
- * - アプリを開くと結果を受け取り、受け取った結果は削除する
+ * - アプリから送られた解析依頼 (画像入り) を Google ドライブの「スクショメモ_解析キュー/jobs」に置く
+ * - 1 分ごとに起動して、送られた順に最大 10 枚を Gemini API に送り、結果を「results」に置く
+ * - アプリが結果を受け取ったら、依頼と結果は「done」に移す (30 日後に自動で削除。消えた時の復元用)
  *
  * 指示文・モデルはアプリ側から毎回送られるので、このコードを更新する必要はありません。
  * Gemini の API キーと合言葉は、アプリの「接続テスト」で自動的に登録されます。
  */
 
-const VERSION = 7;
+const VERSION = 8;
 const FOLDER_NAME = "スクショメモ_解析キュー";
-const BATCH = 5; // 1 回にまとめて Gemini へ送る枚数
-const PER_MINUTE = 10; // 1 分あたりに送る最大枚数 (無料枠の 1 分の上限を超えないように)
-const MAX_RUN_MS = 4.5 * 60 * 1000; // 1 回の起動で使う最大時間 (上限 6 分)
+const PER_RUN = 10; // 1 回の起動 (1 分ごと) で Gemini に送る最大枚数 = 1 分あたりの枚数
 const MAX_ATTEMPTS = 30; // Gemini の混雑 (503 など) や時間切れの時に、やり直す最大回数 (間隔を広げながら約1日)
 const DRIVE_TRIES = 3; // Google ドライブが一時的にエラーを返した時のやり直し回数
+const KEEP_DAYS = 30; // 受け取り済みの依頼・結果を残しておく日数 (復元用)
 
 // ---------------- アプリからの呼び出し ----------------
 
@@ -43,28 +42,26 @@ function doPost(e) {
       case "config":
         if (req.geminiKey) props.setProperty("GEMINI_KEY", req.geminiKey);
         ensureTrigger();
-        return json({ ok: true, version: VERSION, ...counts() });
+        return json(Object.assign({ ok: true, version: VERSION }, counts()));
       case "enqueue":
-        if (req.appUrl) props.setProperty("APP_URL", String(req.appUrl).slice(0, 500));
         return json(enqueue(req.jobs || []));
       case "results":
-        return json({ ok: true, version: VERSION, results: takeResults(req.limit || 50), ...counts() });
+        return json(Object.assign({ ok: true, version: VERSION, results: takeResults(req.limit || 50) }, counts()));
       case "ack":
-        trashByIds(req.ids || [], "result_");
+        moveToDone(folders().results, req.ids || [], "result_");
         return json({ ok: true });
       case "cancel":
-        trashByIds(req.ids || [], "job_");
+        moveToDone(folders().jobs, req.ids || [], "job_");
         return json({ ok: true });
       case "recover":
-        // 受け取り済みでゴミ箱に入れた結果（30 日間残る）を返す。アプリ側の保存に失敗した時の復元用
-        // 40 秒ずつ区切って返す。続きがある時は cursor を返すので、アプリは続きを取りに来る
+        // 受け取り済みの結果 (done フォルダ、以前の版はゴミ箱) を 40 秒ずつ区切って返す
         return json(Object.assign({ ok: true, version: VERSION }, recoverResults(req.cursor || null)));
       case "status":
-        return json({ ok: true, version: VERSION, ...counts() });
+        return json(Object.assign({ ok: true, version: VERSION }, counts()));
       case "kick":
         // アプリからの「すぐ解析を始めて」の合図。1 分ごとの自動起動を待たずに解析する
         processQueue();
-        return json({ ok: true, version: VERSION, ...counts() });
+        return json(Object.assign({ ok: true, version: VERSION }, counts()));
       default:
         return json({ ok: false, error: "不明な操作です: " + req.action });
     }
@@ -78,93 +75,54 @@ function doPost(e) {
 }
 
 function enqueue(jobs) {
-  const folder = getFolder();
+  const f = folders();
   let added = 0;
   jobs.forEach(function (job) {
     if (!job || !job.id || !job.model || !job.body) return;
     const name = "job_" + job.id + ".json";
-    const exists = retry(function () {
-      const it = folder.getFilesByName(name);
-      while (it.hasNext()) if (!it.next().isTrashed()) return true;
-      return false;
-    });
-    if (exists) return;
+    // 同じ依頼がもう届いていれば作らない (アプリが時間切れで送り直した時の二重登録を防ぐ)
+    if (hasFile(f.jobs, name) || hasFile(f.results, "result_" + job.id + ".json")) return;
     const content = JSON.stringify({ id: job.id, model: job.model, body: job.body, attempts: 0 });
     retry(function () {
-      folder.createFile(name, content, "application/json");
+      f.jobs.createFile(name, content, "application/json");
     });
     added++;
   });
+  PropertiesService.getScriptProperties().setProperty("JOBS_AT", String(Date.now()));
   return { ok: true, added: added };
 }
 
 function takeResults(limit) {
   const out = [];
-  listFiles(getFolder(), "result_", limit).forEach(function (f) {
+  listFiles(folders().results, "result_", limit, false).forEach(function (file) {
     try {
       out.push(JSON.parse(retry(function () {
-        return f.getBlob().getDataAsString();
+        return file.getBlob().getDataAsString();
       })));
     } catch (err) {
-      // 作った直後は中身がまだ読めないことがある。30 分たっても読めない時だけ捨てる
-      if (!isDriveError(err) && isOld(f)) f.setTrashed(true);
+      // 作った直後は中身がまだ読めないことがある。次の問い合わせでもう一度読む
     }
   });
   return out;
 }
 
-function recoverResults(cursor) {
-  const started = Date.now();
-  // ゴミ箱全体ではなく、JSON ファイルだけを検索し、このアプリの結果ファイル (result_〜) を集める
-  const it = retry(function () {
-    // 名前の検索は記号の扱いが不確かなので、ファイルの種類 (JSON) で探して名前はここで確かめる
-    return cursor ? DriveApp.continueFileIterator(cursor) : DriveApp.searchFiles('trashed = true and mimeType = "application/json"');
-  });
-  const out = [];
-  while (it.hasNext()) {
-    if (Date.now() - started > 40 * 1000) return { results: out, cursor: it.getContinuationToken() };
-    const f = it.next();
-    if (f.getName().indexOf("result_") !== 0) continue;
-    try {
-      const r = JSON.parse(f.getBlob().getDataAsString());
-      if (!r || !r.id) continue;
-      r.at = f.getDateCreated().getTime();
-      out.push(r);
-    } catch (err) {
-      // 読めないものは飛ばす
-    }
-  }
-  return { results: out, cursor: null };
-}
-
-function trashByIds(ids, prefix) {
-  const folder = getFolder();
-  ids.forEach(function (id) {
-    retry(function () {
-      const it = folder.getFilesByName(prefix + id + ".json");
-      while (it.hasNext()) it.next().setTrashed(true);
-    });
-  });
-}
-
 function counts() {
   const props = PropertiesService.getScriptProperties();
-  let pending;
-  let ready;
+  let pending = 0;
+  let ready = 0;
+  let fresh = true;
   try {
-    const c = countFiles(getFolder());
-    pending = c.pending;
-    ready = c.ready;
-    props.setProperty("LAST_COUNTS", JSON.stringify({ pending: pending, ready: ready }));
+    const f = folders();
+    pending = countFiles(f.jobs, "job_");
+    ready = countFiles(f.results, "result_");
   } catch (err) {
-    const last = JSON.parse(props.getProperty("LAST_COUNTS") || '{"pending":0,"ready":0}');
-    pending = last.pending;
-    ready = last.ready;
+    fresh = false; // 数えられなかった (アプリはこの件数で「見つからない」と判断しない)
   }
   const limit = props.getProperty("LAST_LIMIT");
   const lastError = props.getProperty("LAST_ERROR");
   const busy = props.getProperty("LAST_BUSY");
   return {
+    fresh: fresh,
     busy: busy ? JSON.parse(busy) : null,
     pending: pending,
     ready: ready,
@@ -178,52 +136,58 @@ function counts() {
 // ---------------- 1 分ごとの解析 ----------------
 
 function processQueue() {
+  const props = PropertiesService.getScriptProperties();
+  // 仕事が無い時はすぐ終わる (Google の 1 日の実行時間の上限を使い切らないように)
+  const jobsAt = Number(props.getProperty("JOBS_AT") || 0);
+  const emptyAt = Number(props.getProperty("EMPTY_AT") || 0);
+  const fullCheckAt = Number(props.getProperty("FULL_CHECK_AT") || 0);
+  if (emptyAt > jobsAt && Date.now() - fullCheckAt < 10 * 60 * 1000) return;
+
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(1000)) return; // 前回の処理がまだ動いている
-  const props = PropertiesService.getScriptProperties();
   try {
     const key = props.getProperty("GEMINI_KEY");
     if (!key) return;
-    // 1 日の上限に達した直後は、しばらく問い合わせない (実行時間の節約)
+    // 1 日の上限に達した直後は、しばらく問い合わせない
     const limit = JSON.parse(props.getProperty("LAST_LIMIT") || "null");
     if (limit && limit.daily && Date.now() - limit.at < 30 * 60 * 1000) return;
 
-    const started = Date.now();
-    const folder = getFolder();
-    const handled = {};
-    const gap = Math.ceil((60 * 1000 * BATCH) / PER_MINUTE); // BATCH 枚ごとに空ける時間
-    while (Date.now() - started < MAX_RUN_MS) {
-      const batchStarted = Date.now();
-      // 送られた順 (名前順) に選ぶ。混雑でやり直し待ちの依頼は、待ち時間が過ぎるまで飛ばす
-      const jobs = [];
-      let read = 0;
-      listFiles(folder, "job_", 100000, true).some(function (f) {
-        if (jobs.length >= BATCH || read >= BATCH * 6) return true;
-        if (handled[f.getName()]) return false;
-        handled[f.getName()] = true;
-        read++;
-        try {
-          const job = JSON.parse(retry(function () {
-            return f.getBlob().getDataAsString();
-          }));
-          if (job.nextAt && job.nextAt > Date.now()) return false;
-          jobs.push({ file: f, job: job });
-        } catch (err) {
-          if (isDriveError(err)) throw err;
-          // 作った直後は中身がまだ読めないことがある (Google ドライブの仕様)。捨てずに次の起動でもう一度読む
-          if (isOld(f)) {
-            const id = f.getName().slice(4, -5);
-            finish(folder, { file: f, job: { id: id } }, { id: id, ok: false, status: 0, error: "依頼を読み込めませんでした" });
-          }
-        }
-        return false;
-      });
-      if (jobs.length === 0) return;
-      props.setProperty("LAST_RUN", String(Date.now()));
+    cleanupOnceADay(props);
 
-      let responses;
+    const f = folders();
+    const listedAt = Date.now();
+    props.setProperty("FULL_CHECK_AT", String(listedAt));
+    // 送られた順 (名前順) に選ぶ。混雑でやり直し待ちの依頼は、待ち時間が過ぎるまで飛ばす
+    const all = listFiles(f.jobs, "job_", 100000, true);
+    if (all.length === 0) {
+      props.setProperty("EMPTY_AT", String(listedAt));
+      props.deleteProperty("LAST_BUSY");
+      return;
+    }
+    const jobs = [];
+    for (let i = 0; i < all.length && jobs.length < PER_RUN && i < PER_RUN * 6; i++) {
+      const file = all[i];
       try {
-        responses = UrlFetchApp.fetchAll(
+        const job = JSON.parse(retry(function () {
+          return file.getBlob().getDataAsString();
+        }));
+        if (job.nextAt && job.nextAt > Date.now()) continue;
+        jobs.push({ file: file, job: job });
+      } catch (err) {
+        if (isDriveError(err)) throw err;
+        // 作った直後は中身がまだ読めないことがある。30 分たっても読めない時だけ「失敗」として返す
+        if (isOld(file)) {
+          const id = file.getName().slice(4, -5);
+          finish(f, { file: file, job: { id: id } }, { id: id, ok: false, status: 0, error: "依頼を読み込めませんでした" });
+        }
+      }
+    }
+    if (jobs.length === 0) return;
+    props.setProperty("LAST_RUN", String(Date.now()));
+
+    let responses;
+    try {
+      responses = UrlFetchApp.fetchAll(
         jobs.map(function (j) {
           return {
             url: "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(j.job.model) + ":generateContent",
@@ -234,54 +198,43 @@ function processQueue() {
             muteHttpExceptions: true,
           };
         }),
+      );
+    } catch (err) {
+      // 時間切れなど: 失敗にはせず、少し待ってからやり直す
+      jobs.forEach(function (j) {
+        postpone(f, j, "時間切れ");
+      });
+      props.setProperty("LAST_BUSY", JSON.stringify({ at: Date.now(), reason: "時間切れ" }));
+      return;
+    }
+
+    let busy = 0;
+    responses.forEach(function (res, i) {
+      const j = jobs[i];
+      const code = res.getResponseCode();
+      const text = res.getContentText();
+      if (code === 200) {
+        props.setProperty("LAST_OK", String(Date.now()));
+        props.deleteProperty("LAST_LIMIT");
+        return finish(f, j, { id: j.job.id, ok: true, status: code, body: text });
+      }
+      if (code === 429) {
+        // 上限: 依頼はそのまま残し、次の起動で再挑戦
+        props.setProperty(
+          "LAST_LIMIT",
+          JSON.stringify({ at: Date.now(), daily: /per.?day|PerDay|daily/i.test(text), message: text.slice(0, 500) }),
         );
-      } catch (err) {
-        // 時間切れなど: 失敗にはせず、少し待ってからやり直す
-        jobs.forEach(function (j) {
-          postpone(folder, j, "時間切れ");
-        });
-        props.setProperty("LAST_BUSY", JSON.stringify({ at: Date.now(), reason: "時間切れ" }));
         return;
       }
-
-      let rateLimited = false;
-      let busy = 0;
-      responses.forEach(function (res, i) {
-        const j = jobs[i];
-        const code = res.getResponseCode();
-        const text = res.getContentText();
-        if (code === 200) {
-          props.setProperty("LAST_OK", String(Date.now()));
-          props.deleteProperty("LAST_LIMIT");
-          return finish(folder, j, { id: j.job.id, ok: true, status: code, body: text });
-        }
-        if (code === 429) {
-          rateLimited = true; // 上限: 依頼はそのまま残し、次の起動で再挑戦
-          props.setProperty(
-            "LAST_LIMIT",
-            JSON.stringify({ at: Date.now(), daily: /per.?day|PerDay|daily/i.test(text), message: text.slice(0, 500) }),
-          );
-          return;
-        }
-        if ((code >= 500 || code === 408) && (j.job.attempts || 0) + 1 < MAX_ATTEMPTS) {
-          busy++;
-          postpone(folder, j, "HTTP " + code);
-          return;
-        }
-        finish(folder, j, { id: j.job.id, ok: false, status: code, error: text.slice(0, 2000) });
-      });
-      props.deleteProperty("LAST_ERROR");
-      if (busy) props.setProperty("LAST_BUSY", JSON.stringify({ at: Date.now(), reason: "Gemini が混雑中" }));
-      else props.deleteProperty("LAST_BUSY");
-      if (rateLimited) return;
-      if (busy === jobs.length) return; // 全部混雑なら、この起動ではもう送らない
-      // 1 分あたりの枚数を超えないように待つ
-      const wait = gap - (Date.now() - batchStarted);
-      if (wait > 0) {
-        if (Date.now() - started + wait >= MAX_RUN_MS) return;
-        Utilities.sleep(wait);
+      if (code >= 500 || code === 408) {
+        busy++;
+        return postpone(f, j, "HTTP " + code);
       }
-    }
+      finish(f, j, { id: j.job.id, ok: false, status: code, error: text.slice(0, 2000) });
+    });
+    props.deleteProperty("LAST_ERROR");
+    if (busy) props.setProperty("LAST_BUSY", JSON.stringify({ at: Date.now(), reason: "Gemini が混雑中" }));
+    else props.deleteProperty("LAST_BUSY");
   } catch (err) {
     props.setProperty("LAST_ERROR", JSON.stringify({ at: Date.now(), message: String(err && err.message ? err.message : err).slice(0, 300) }));
     Logger.log("解析を中断しました (次の起動で再開します): " + err);
@@ -291,33 +244,133 @@ function processQueue() {
 }
 
 /** 混雑・時間切れ: 失敗にせず、間隔を広げながら (1, 2, 4 … 最大 60 分後) やり直す */
-function postpone(folder, j, reason) {
+function postpone(f, j, reason) {
   j.job.attempts = (j.job.attempts || 0) + 1;
+  if (j.job.attempts >= MAX_ATTEMPTS) {
+    return finish(f, j, { id: j.job.id, ok: false, status: 503, error: "何度やり直しても解析できませんでした (" + reason + ")" });
+  }
   j.job.nextAt = Date.now() + Math.min(60, Math.pow(2, j.job.attempts - 1)) * 60 * 1000;
   j.job.lastReason = reason;
-  if (j.job.attempts >= MAX_ATTEMPTS) {
-    return finish(folder, j, { id: j.job.id, ok: false, status: 503, error: "何度やり直しても解析できませんでした (" + reason + ")" });
-  }
   retry(function () {
     j.file.setContent(JSON.stringify(j.job));
   });
 }
 
-function finish(folder, j, result) {
+/** 結果を results に置き、依頼は done に移す (結果を先に作るので、途中で止まっても依頼は消えない) */
+function finish(f, j, result) {
   retry(function () {
-    folder.createFile("result_" + j.job.id + ".json", JSON.stringify(result), "application/json");
+    f.results.createFile("result_" + j.job.id + ".json", JSON.stringify(result), "application/json");
   });
   retry(function () {
-    j.file.setTrashed(true);
+    j.file.moveTo(f.done);
   });
+}
+
+function moveToDone(from, ids, prefix) {
+  const done = folders().done;
+  ids.forEach(function (id) {
+    retry(function () {
+      const it = from.getFilesByName(prefix + id + ".json");
+      while (it.hasNext()) it.next().moveTo(done);
+    });
+  });
+}
+
+/** 受け取り済みの結果を返す。done フォルダ → 以前の版でゴミ箱に入れた結果、の順に 40 秒ずつ */
+function recoverResults(cursor) {
+  const started = Date.now();
+  let c = cursor ? JSON.parse(cursor) : { p: "d", t: null };
+  const out = [];
+  while (c) {
+    const it = retry(function () {
+      if (c.t) return DriveApp.continueFileIterator(c.t);
+      return c.p === "d" ? folders().done.getFiles() : DriveApp.searchFiles('trashed = true and mimeType = "application/json"');
+    });
+    while (it.hasNext()) {
+      if (Date.now() - started > 40 * 1000) return { results: out, cursor: JSON.stringify({ p: c.p, t: it.getContinuationToken() }) };
+      const file = it.next();
+      if (file.getName().indexOf("result_") !== 0) continue;
+      try {
+        const r = JSON.parse(file.getBlob().getDataAsString());
+        if (!r || !r.id) continue;
+        r.at = file.getDateCreated().getTime();
+        out.push(r);
+      } catch (err) {
+        // 読めないものは飛ばす
+      }
+    }
+    c = c.p === "d" ? { p: "t", t: null } : null;
+  }
+  return { results: out, cursor: null };
+}
+
+/** 1 日 1 回、done フォルダの古いファイル (30 日より前) をゴミ箱へ */
+function cleanupOnceADay(props) {
+  const today = new Date().toDateString();
+  if (props.getProperty("CLEAN_DAY") === today) return;
+  props.setProperty("CLEAN_DAY", today);
+  try {
+    const limit = Date.now() - KEEP_DAYS * 24 * 60 * 60 * 1000;
+    const started = Date.now();
+    const it = folders().done.getFiles();
+    while (it.hasNext() && Date.now() - started < 30 * 1000) {
+      const file = it.next();
+      if (file.getDateCreated().getTime() < limit) file.setTrashed(true);
+    }
+  } catch (err) {
+    Logger.log("古いファイルの整理を中断しました: " + err);
+  }
 }
 
 // ---------------- 補助 ----------------
 
+/** フォルダ: ルートの下に jobs (解析待ち) / results (受け取り待ち) / done (受け取り済み) */
+let cachedFolders = null;
+function folders() {
+  if (cachedFolders) return cachedFolders;
+  const props = PropertiesService.getScriptProperties();
+  const root = getFolder();
+  const sub = function (name) {
+    const key = "FOLDER_" + name.toUpperCase();
+    const id = props.getProperty(key);
+    if (id) {
+      try {
+        return retry(function () {
+          return DriveApp.getFolderById(id);
+        });
+      } catch (err) {
+        if (isDriveError(err) && !/not found|見つかりません/i.test(String(err))) throw err;
+      }
+    }
+    const folder = retry(function () {
+      const it = root.getFoldersByName(name);
+      return it.hasNext() ? it.next() : root.createFolder(name);
+    });
+    props.setProperty(key, folder.getId());
+    return folder;
+  };
+  const f = { root: root, jobs: sub("jobs"), results: sub("results"), done: sub("done") };
+  // 以前の版 (ルートに直接置いていた) の依頼・結果を、新しいフォルダに移す
+  if (props.getProperty("MIGRATED") !== "8") {
+    const it = root.getFiles();
+    while (it.hasNext()) {
+      const file = it.next();
+      if (file.isTrashed()) continue;
+      const n = file.getName();
+      if (n.indexOf("job_") === 0) file.moveTo(f.jobs);
+      else if (n.indexOf("result_") === 0) file.moveTo(f.results);
+    }
+    props.setProperty("MIGRATED", "8");
+    props.setProperty("JOBS_AT", String(Date.now()));
+  }
+  cachedFolders = f;
+  return f;
+}
+
 /** 作ってから 30 分以上たったファイルか */
-function isOld(f) {
+function isOld(file) {
   try {
-    return Date.now() - f.getDateCreated().getTime() > 30 * 60 * 1000;
+    return Date.now() - file.getDateCreated().getTime() > 30 * 60 * 1000;
   } catch (err) {
     return false;
   }
@@ -340,18 +393,23 @@ function isDriveError(err) {
   return /ドライブ|Drive|サービス エラー|Service error/i.test(String(err && err.message ? err.message : err));
 }
 
+function hasFile(folder, name) {
+  return retry(function () {
+    return folder.getFilesByName(name).hasNext();
+  });
+}
+
 function listFiles(folder, prefix, limit, sorted) {
   return retry(function () {
     const out = [];
     const it = folder.getFiles();
     while (it.hasNext() && (sorted || out.length < limit)) {
-      const f = it.next();
-      // ゴミ箱に入れた（処理済みの）ファイルは扱わない
-      if (f.getName().indexOf(prefix) === 0 && !f.isTrashed()) out.push(f);
+      const file = it.next();
+      if (file.getName().indexOf(prefix) === 0) out.push(file);
     }
     if (sorted) {
       // 名前 (= 送られた順の ID) で並べる
-      const named = out.map(function (f) { return { f: f, n: f.getName() }; });
+      const named = out.map(function (file) { return { f: file, n: file.getName() }; });
       named.sort(function (a, b) { return a.n < b.n ? -1 : a.n > b.n ? 1 : 0; });
       return named.slice(0, limit).map(function (x) { return x.f; });
     }
@@ -359,20 +417,12 @@ function listFiles(folder, prefix, limit, sorted) {
   });
 }
 
-function countFiles(folder) {
+function countFiles(folder, prefix) {
   return retry(function () {
-    let pending = 0;
-    let ready = 0;
+    let n = 0;
     const it = folder.getFiles();
-    while (it.hasNext()) {
-      const f = it.next();
-      const n = f.getName();
-      if (n.indexOf("job_") !== 0 && n.indexOf("result_") !== 0) continue;
-      if (f.isTrashed()) continue;
-      if (n.indexOf("job_") === 0) pending++;
-      else ready++;
-    }
-    return { pending: pending, ready: ready };
+    while (it.hasNext()) if (it.next().getName().indexOf(prefix) === 0) n++;
+    return n;
   });
 }
 
@@ -409,7 +459,7 @@ function json(obj) {
 
 /** 最初に 1 回だけエディタから実行して、ドライブなどへのアクセスを許可するための関数 */
 function setup() {
-  getFolder();
+  folders();
   ensureTrigger();
   Logger.log("準備ができました。次に「デプロイ」→「新しいデプロイ」でウェブアプリとして公開してください。");
 }
